@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -110,13 +111,24 @@ namespace VideoCamServer
         private long _unsupportedPacketCounter;
         private int _lastFrameWidth;
         private int _lastFrameHeight;
+        private bool _waitingForKeyFrame = true;
+        private int _lastStartedFrameId = -1;
+        private byte[] _sps;
+        private byte[] _pps;
+        private long _completedNalCounter;
+        private long _droppedFragmentCounter;
+        private long _decodedFrameCounter;
+        private long _emittedFrameCounter;
+        private long _lastStatsLogTick;
 
         private const int UdpFragmentHeaderSize = 12;
         private static readonly byte[] UdpFragmentMagic = new byte[] { (byte)'V', (byte)'C', (byte)'A', (byte)'M' };
         private const byte UdpFragmentVersion = 1;
-        private const int UdpReassemblyTimeoutMs = 30000; // increase timeout to allow slow fragment arrival
+        private const int UdpReassemblyTimeoutMs = 1000;
+        private const int MaxPendingAssemblies = 24;
 
         private readonly object _reassemblyLock = new object();
+        private readonly object _decodeLock = new object();
         private readonly Dictionary<uint, UdpNalAssemblyState> _udpNalAssemblies = new Dictionary<uint, UdpNalAssemblyState>();
 
         public VideoProcessor()
@@ -130,7 +142,6 @@ namespace VideoCamServer
             try
             {
                 _h264Decoder = new H264FfmpegDecoder();
-                _h264Decoder._onlyDecodeIdr = true;
                 _ffmpegDecoderContext = new IntPtr(1);
                 LogHelper.WriteInfoLog("[Decoder] 解码器初始化完成。");
             }
@@ -196,21 +207,55 @@ namespace VideoCamServer
                     return;
                 }
 
-                LogHelper.WriteInfoLog($"[Decoder] 尝试解码 packetToDecode 长度={packetToDecode.Length} start={BitConverter.ToString(packetToDecode, 0, Math.Min(8, packetToDecode.Length))}");
-                if (!_h264Decoder.TryDecode(packetToDecode, out byte[] decodedFrame, out int width, out int height))
+                UpdateParameterSets(packetToDecode);
+                bool isKeyFrame = ContainsNalType(packetToDecode, 5);
+                if (_waitingForKeyFrame)
                 {
-                    _unsupportedPacketCounter++;
-                    if (_unsupportedPacketCounter % 120 == 0)
+                    if (!isKeyFrame)
                     {
-                        LogHelper.WriteInfoLog("[Decoder] 当前 UDP 包未形成可解码帧，等待更多 H.264 数据...");
+                        _droppedFragmentCounter++;
+                        LogStatsIfDue();
+                        return;
                     }
+
+                    bool hasSps = ContainsNalType(packetToDecode, 7);
+                    bool hasPps = ContainsNalType(packetToDecode, 8);
+                    if ((!hasSps && _sps == null) || (!hasPps && _pps == null))
+                    {
+                        _droppedFragmentCounter++;
+                        LogStatsIfDue();
+                        return;
+                    }
+
+                    packetToDecode = PrependParameterSets(packetToDecode);
+                    _waitingForKeyFrame = false;
+                    LogHelper.WriteInfoLog("[Decoder] 收到完整关键帧，恢复连续解码");
+                }
+
+                bool decoded;
+                byte[] decodedFrame;
+                int width;
+                int height;
+                lock (_decodeLock)
+                {
+                    decoded = _h264Decoder.TryDecode(
+                        packetToDecode,
+                        out decodedFrame,
+                        out width,
+                        out height);
+                }
+
+                if (!decoded)
+                {
+                    LogStatsIfDue();
                     return;
                 }
-                LogHelper.WriteInfoLog($"[Decoder] 解码成功 width={width} height={height} frameBytes={decodedFrame.Length}");
+                _decodedFrameCounter++;
 
                 var now = DateTime.UtcNow;
                 if ((now - _lastFrameTime).TotalMilliseconds < (1000.0 / TargetFps))
                 {
+                    LogStatsIfDue();
                     return;
                 }
                 _lastFrameTime = now;
@@ -219,6 +264,8 @@ namespace VideoCamServer
 
                 EnsureVirtualCameraInitialized(width, height);
                 _virtualCamera?.PushFrame(decodedFrame);
+                _emittedFrameCounter++;
+                LogStatsIfDue();
             }
             catch (Exception ex)
             {
@@ -226,9 +273,219 @@ namespace VideoCamServer
             }
         }
 
+        public void ResetStream()
+        {
+            try
+            {
+                lock (_reassemblyLock)
+                {
+                    _udpNalAssemblies.Clear();
+                }
+
+                _waitingForKeyFrame = true;
+                _lastStartedFrameId = -1;
+                _lastFrameTime = DateTime.MinValue;
+                _sps = null;
+                _pps = null;
+                lock (_decodeLock)
+                {
+                    _h264Decoder?.Reset();
+                }
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteExceptionLog($"[Decoder] 重置视频流失败: {ex.Message}");
+            }
+        }
+
+        private void RegisterFrameId(int frameId)
+        {
+            if (_lastStartedFrameId >= 0)
+            {
+                int difference = (frameId - _lastStartedFrameId) & 0xFFFF;
+                if (difference > 1 && difference < 0x8000)
+                {
+                    MarkDiscontinuity();
+                }
+            }
+
+            _lastStartedFrameId = frameId;
+        }
+
+        private void MarkDiscontinuity()
+        {
+            if (_waitingForKeyFrame)
+            {
+                return;
+            }
+
+            _waitingForKeyFrame = true;
+            _droppedFragmentCounter++;
+            try
+            {
+                lock (_decodeLock)
+                {
+                    _h264Decoder?.Reset();
+                }
+            }
+            catch (Exception ex)
+            {
+                LogHelper.WriteExceptionLog($"[Decoder] 丢包后重置失败: {ex.Message}");
+            }
+        }
+
+        private void UpdateParameterSets(byte[] data)
+        {
+            foreach (var nal in EnumerateNalUnits(data))
+            {
+                byte[] nalData = new byte[nal.Length];
+                Buffer.BlockCopy(data, nal.Offset, nalData, 0, nal.Length);
+
+                if (nal.Type == 7)
+                {
+                    _sps = nalData;
+                }
+                else if (nal.Type == 8)
+                {
+                    _pps = nalData;
+                }
+            }
+        }
+
+        private byte[] PrependParameterSets(byte[] packet)
+        {
+            bool hasSps = ContainsNalType(packet, 7);
+            bool hasPps = ContainsNalType(packet, 8);
+            var parts = new List<byte[]>(3);
+
+            if (!hasSps && _sps != null)
+            {
+                parts.Add(_sps);
+            }
+            if (!hasPps && _pps != null)
+            {
+                parts.Add(_pps);
+            }
+            parts.Add(packet);
+
+            if (parts.Count == 1)
+            {
+                return packet;
+            }
+
+            int totalLength = 0;
+            foreach (byte[] part in parts)
+            {
+                totalLength += part.Length;
+            }
+
+            byte[] result = new byte[totalLength];
+            int offset = 0;
+            foreach (byte[] part in parts)
+            {
+                Buffer.BlockCopy(part, 0, result, offset, part.Length);
+                offset += part.Length;
+            }
+
+            return result;
+        }
+
+        private static bool ContainsNalType(byte[] data, int targetType)
+        {
+            foreach (var nal in EnumerateNalUnits(data))
+            {
+                if (nal.Type == targetType)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static IEnumerable<(int Offset, int Length, int Type)> EnumerateNalUnits(byte[] data)
+        {
+            int position = 0;
+            while (position + 3 < data.Length)
+            {
+                int startCodeLength = 0;
+                if (data[position] == 0 && data[position + 1] == 0 && data[position + 2] == 1)
+                {
+                    startCodeLength = 3;
+                }
+                else if (position + 4 < data.Length &&
+                         data[position] == 0 &&
+                         data[position + 1] == 0 &&
+                         data[position + 2] == 0 &&
+                         data[position + 3] == 1)
+                {
+                    startCodeLength = 4;
+                }
+
+                if (startCodeLength == 0)
+                {
+                    position++;
+                    continue;
+                }
+
+                int nalStart = position;
+                int payloadStart = position + startCodeLength;
+                int nextStart = data.Length;
+                for (int search = payloadStart + 1; search + 2 < data.Length; search++)
+                {
+                    bool isThreeByteStart =
+                        data[search] == 0 &&
+                        data[search + 1] == 0 &&
+                        data[search + 2] == 1;
+                    bool isFourByteStart =
+                        search + 3 < data.Length &&
+                        data[search] == 0 &&
+                        data[search + 1] == 0 &&
+                        data[search + 2] == 0 &&
+                        data[search + 3] == 1;
+
+                    if (isThreeByteStart || isFourByteStart)
+                    {
+                        nextStart = search;
+                        break;
+                    }
+                }
+
+                int nalLength = nextStart - nalStart;
+                if (nalLength > startCodeLength)
+                {
+                    int nalType = data[payloadStart] & 0x1F;
+                    yield return (nalStart, nalLength, nalType);
+                }
+
+                position = nextStart;
+            }
+        }
+
+        private void LogStatsIfDue()
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastStatsLogTick < 5000)
+            {
+                return;
+            }
+
+            _lastStatsLogTick = now;
+            LogHelper.WriteInfoLog(
+                $"[VideoProcessor] decoded={_decodedFrameCounter} emitted={_emittedFrameCounter} " +
+                $"assembled={_completedNalCounter} dropped={_droppedFragmentCounter} " +
+                $"waitingKeyFrame={_waitingForKeyFrame}");
+        }
+
         private bool IsAnnexBPacket(byte[] data)
         {
-            return data.Length >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1;
+            if (data.Length < 3 || data[0] != 0 || data[1] != 0)
+            {
+                return false;
+            }
+
+            return data[2] == 1 ||
+                   (data.Length >= 4 && data[2] == 0 && data[3] == 1);
         }
 
         private bool TryReassembleFragment(byte[] data, out byte[] nalData, out bool isFragmentPacket)
@@ -247,7 +504,7 @@ namespace VideoCamServer
             bool isStart = (flags & 0x1) != 0;
             bool isEnd = (flags & 0x2) != 0;
 
-            LogHelper.WriteInfoLog($"[UDP Fragment] magic={Encoding.ASCII.GetString(data, 0, 4)} version={data[4]} frameId={frameId} nalIndex={nalIndex} fragmentIndex={fragmentIndex} start={isStart} end={isEnd} totalLen={data.Length}");
+            RegisterFrameId(frameId);
 
             if (data.Length == UdpFragmentHeaderSize && !isStart && !isEnd)
             {
@@ -265,21 +522,39 @@ namespace VideoCamServer
 
                 if (!_udpNalAssemblies.TryGetValue(key, out UdpNalAssemblyState assembly))
                 {
+                    if (!isStart)
+                    {
+                        _droppedFragmentCounter++;
+                        MarkDiscontinuity();
+                        return false;
+                    }
+
                     assembly = new UdpNalAssemblyState(frameId, nalIndex);
                     _udpNalAssemblies[key] = assembly;
-                    LogHelper.WriteInfoLog($"[UDP Fragment] 创建新组包 state frameId={frameId} nalIndex={nalIndex}");
+                }
+                else if (isStart && assembly.HasStart)
+                {
+                    _udpNalAssemblies.Remove(key);
+                    assembly = new UdpNalAssemblyState(frameId, nalIndex);
+                    _udpNalAssemblies[key] = assembly;
                 }
 
                 assembly.AddFragment(fragmentIndex, payload, isStart, isEnd);
                 if (!assembly.IsComplete())
                 {
-                    LogHelper.WriteInfoLog($"[UDP Fragment] 当前组包未完成 frameId={frameId} nalIndex={nalIndex} fragments={assembly.Fragments.Count}/? start={assembly.HasStart} end={assembly.HasEnd}");
+                    if (isEnd)
+                    {
+                        _udpNalAssemblies.Remove(key);
+                        _droppedFragmentCounter++;
+                        MarkDiscontinuity();
+                    }
+
                     return false;
                 }
 
                 nalData = assembly.BuildNal();
-                LogHelper.WriteInfoLog($"[UDP Fragment] 组包完成 frameId={frameId} nalIndex={nalIndex} totalNalSize={nalData.Length}");
                 _udpNalAssemblies.Remove(key);
+                _completedNalCounter++;
                 return true;
             }
         }
@@ -294,16 +569,35 @@ namespace VideoCamServer
                 if (pair.Value.LastUpdated < threshold)
                 {
                     staleKeys.Add(pair.Key);
-                    LogHelper.WriteInfoLog($"[UDP Fragment Cleanup] 标记过期组包 frameId={pair.Value.FrameId} nalIndex={pair.Value.NalIndex} lastUpdated={pair.Value.LastUpdated}");
                 }
             }
             foreach (var key in staleKeys)
             {
-                if (_udpNalAssemblies.TryGetValue(key, out var removed))
-                {
-                    LogHelper.WriteInfoLog($"[UDP Fragment Cleanup] 移除过期组包 frameId={removed.FrameId} nalIndex={removed.NalIndex}");
-                }
                 _udpNalAssemblies.Remove(key);
+            }
+
+            if (staleKeys.Count > 0)
+            {
+                _droppedFragmentCounter += staleKeys.Count;
+                MarkDiscontinuity();
+            }
+
+            if (_udpNalAssemblies.Count > MaxPendingAssemblies)
+            {
+                uint oldestKey = 0;
+                DateTime oldestTime = DateTime.MaxValue;
+                foreach (var pair in _udpNalAssemblies)
+                {
+                    if (pair.Value.LastUpdated < oldestTime)
+                    {
+                        oldestTime = pair.Value.LastUpdated;
+                        oldestKey = pair.Key;
+                    }
+                }
+
+                _udpNalAssemblies.Remove(oldestKey);
+                _droppedFragmentCounter++;
+                MarkDiscontinuity();
             }
         }
 
@@ -329,12 +623,10 @@ namespace VideoCamServer
                 LastUpdated = DateTime.UtcNow;
                 if (isStart)
                 {
-                    if (!HasStart) LogHelper.WriteInfoLog($"[UDP Fragment State] 收到 Start fragment for frameId={FrameId} nalIndex={NalIndex} index={fragmentIndex}");
                     HasStart = true;
                 }
                 if (isEnd)
                 {
-                    if (!HasEnd) LogHelper.WriteInfoLog($"[UDP Fragment State] 收到 End fragment for frameId={FrameId} nalIndex={NalIndex} index={fragmentIndex}");
                     HasEnd = true;
                     ExpectedLastFragmentIndex = fragmentIndex;
                 }
@@ -382,8 +674,11 @@ namespace VideoCamServer
             if (_ffmpegDecoderContext != IntPtr.Zero)
             {
                 LogHelper.WriteInfoLog("[Decoder] 正在关闭解码器并释放资源...");
-                _h264Decoder?.Dispose();
-                _h264Decoder = null;
+                lock (_decodeLock)
+                {
+                    _h264Decoder?.Dispose();
+                    _h264Decoder = null;
+                }
                 _ffmpegDecoderContext = IntPtr.Zero;
             }
 
@@ -516,6 +811,7 @@ namespace VideoCamServer
         private TcpListener _tcpListener;
         private UdpClient _udpClient;
         private CancellationTokenSource _cancellationTokenSource;
+        private int _connectedTcpClients;
     //private const int UdpFragmentHeaderSize = 8;
     //        private const byte UdpFragmentVersion = 1;
         private readonly VideoProcessor _videoProcessor;
@@ -552,7 +848,10 @@ namespace VideoCamServer
                     if (await Task.WhenAny(clientTask, Task.Delay(-1, token)) == clientTask)
                     {
                         TcpClient client = await clientTask;
+                        client.NoDelay = true;
                         var remoteIp = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
+                        Interlocked.Increment(ref _connectedTcpClients);
+                        _videoProcessor.ResetStream();
                         _stateManager.UpdateClientIp(remoteIp);
                         _stateManager.IsClientConnected = true; // 更新连接状态
                         LogHelper.WriteInfoLog($"[TCP] 客户端已连接: {remoteIp}");
@@ -578,6 +877,14 @@ namespace VideoCamServer
                         if (bytesRead == 0) break; // 客户端断开连接
 
                         string message = Encoding.UTF8.GetString(buffer, 0, bytesRead).Trim();
+                        if (message == "VSTR")
+                        {
+                            byte[] ack = Encoding.ASCII.GetBytes("ACK");
+                            await stream.WriteAsync(ack, 0, ack.Length, token);
+                            await ReceiveVideoTcpStream(stream, token);
+                            break;
+                        }
+
                         LogHelper.WriteInfoLog($"[TCP 接收] 收到控制命令: {message}");
 
                         // 解析并处理控制命令
@@ -593,10 +900,77 @@ namespace VideoCamServer
                 catch (Exception ex) { LogHelper.WriteExceptionLog($"[TCP 处理] 客户端连接中断或发生错误: {ex.Message}"); }
                 finally
                 {
-                    _stateManager.IsClientConnected = false; // 更新断开状态
+                    if (Interlocked.Decrement(ref _connectedTcpClients) <= 0)
+                    {
+                        _connectedTcpClients = 0;
+                        _videoProcessor.ResetStream();
+                        _stateManager.IsClientConnected = false;
+                    }
                 }
             }
             LogHelper.WriteInfoLog($"[TCP] 客户端断开连接。");
+        }
+
+        private async Task ReceiveVideoTcpStream(Stream stream, CancellationToken token)
+        {
+            byte[] lengthBuffer = new byte[4];
+            LogHelper.WriteInfoLog("[TCP Video] 可靠视频通道已建立");
+
+            while (!token.IsCancellationRequested)
+            {
+                if (!await ReadExactAsync(stream, lengthBuffer, 0, lengthBuffer.Length, token))
+                {
+                    break;
+                }
+
+                int frameLength =
+                    (lengthBuffer[0] << 24) |
+                    (lengthBuffer[1] << 16) |
+                    (lengthBuffer[2] << 8) |
+                    lengthBuffer[3];
+
+                if (frameLength <= 0 || frameLength > 8 * 1024 * 1024)
+                {
+                    LogHelper.WriteExceptionLog($"[TCP Video] 非法帧长度: {frameLength}");
+                    break;
+                }
+
+                byte[] frameData = new byte[frameLength];
+                if (!await ReadExactAsync(stream, frameData, 0, frameLength, token))
+                {
+                    break;
+                }
+
+                _videoProcessor.ProcessUdpPacket(frameData);
+            }
+
+            LogHelper.WriteInfoLog("[TCP Video] 可靠视频通道已关闭");
+        }
+
+        private static async Task<bool> ReadExactAsync(
+            Stream stream,
+            byte[] buffer,
+            int offset,
+            int count,
+            CancellationToken token)
+        {
+            int totalRead = 0;
+            while (totalRead < count)
+            {
+                int read = await stream.ReadAsync(
+                    buffer,
+                    offset + totalRead,
+                    count - totalRead,
+                    token);
+                if (read == 0)
+                {
+                    return false;
+                }
+
+                totalRead += read;
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -625,7 +999,13 @@ namespace VideoCamServer
         {
             try
             {
-                _udpClient = new UdpClient(UdpPort);
+                _udpClient = new UdpClient(UdpPort)
+                {
+                    Client =
+                    {
+                        ReceiveBufferSize = 4 * 1024 * 1024
+                    }
+                };
                 while (!token.IsCancellationRequested)
                 {
                     var receiveTask = _udpClient.ReceiveAsync();
@@ -634,19 +1014,22 @@ namespace VideoCamServer
                         var result = await receiveTask;
                         var data = result.Buffer;
 
-                        if (data.Length >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
+                        bool isAnnexB =
+                            (data.Length >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) ||
+                            (data.Length >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1);
+                        if (isAnnexB)
                         {
-                            LogHelper.WriteInfoLog($"[UDP] 收到 Annex-B H.264 包 from={result.RemoteEndPoint} 长度={data.Length} 头={BitConverter.ToString(data, 0, Math.Min(16, data.Length))}");
+                           // LogHelper.WriteInfoLog($"[UDP] 收到 Annex-B H.264 包 from={result.RemoteEndPoint} 长度={data.Length} 头={BitConverter.ToString(data, 0, Math.Min(16, data.Length))}");
                             _videoProcessor.ProcessUdpPacket(result.Buffer);
                         }
                         else if (data.Length >= UdpFragmentHeaderSize && data.Take(UdpFragmentMagic.Length).SequenceEqual(UdpFragmentMagic) && data[4] == UdpFragmentVersion)
                         {
-                            LogHelper.WriteInfoLog($"[UDP] 收到 H.264 分片包 from={result.RemoteEndPoint} 长度={data.Length} 头={BitConverter.ToString(data, 0, Math.Min(16, data.Length))}");
+                            //LogHelper.WriteInfoLog($"[UDP] 收到 H.264 分片包 from={result.RemoteEndPoint} 长度={data.Length} 头={BitConverter.ToString(data, 0, Math.Min(16, data.Length))}");
                             _videoProcessor.ProcessUdpPacket(result.Buffer);
                         }
                         else
                         {
-                            LogHelper.WriteInfoLog($"[UDP] 非标准H264包 from={result.RemoteEndPoint}，前16字节: {BitConverter.ToString(data, 0, Math.Min(16, data.Length))} 长度: {data.Length}");
+                            //LogHelper.WriteInfoLog($"[UDP] 非标准H264包 from={result.RemoteEndPoint}，前16字节: {BitConverter.ToString(data, 0, Math.Min(16, data.Length))} 长度: {data.Length}");
                         }
                     }
                 }

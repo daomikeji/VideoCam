@@ -19,6 +19,8 @@ namespace VideoCamServer.Helper
             _writeBuffer = GC.AllocateUninitializedArray<byte>(size, pinned: true);
         }
 
+        public int Capacity => _renderBuffer.Length;
+
         public void Push(Span<byte> data)
         {
             //if (!_isReading)
@@ -39,9 +41,7 @@ namespace VideoCamServer.Helper
             lock (_gate)
             {
                 _isReading = true;
-                var copy = new byte[_writeLength];
-                Buffer.BlockCopy(_renderBuffer, 0, copy, 0, _writeLength);
-                return (copy,_writeLength);
+                return (_renderBuffer, _writeLength);
             }
         }
         public void ReadEnd()

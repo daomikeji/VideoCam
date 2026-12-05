@@ -7,11 +7,23 @@
     <UseWPF>true</UseWPF>
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
     <Platforms>AnyCPU;x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="FFmpeg.AutoGen" Version="7.1.1" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\VirtualCam\x64\Debug\VirtualCam.dll"
+          Link="VirtualCam.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          Condition="'$(Configuration)' == 'Debug' And Exists('..\VirtualCam\x64\Debug\VirtualCam.dll')" />
+    <None Include="..\VirtualCam\x64\Release\VirtualCam.dll"
+          Link="VirtualCam.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          Condition="'$(Configuration)' == 'Release' And Exists('..\VirtualCam\x64\Release\VirtualCam.dll')" />
   </ItemGroup>
 
   <ItemGroup>

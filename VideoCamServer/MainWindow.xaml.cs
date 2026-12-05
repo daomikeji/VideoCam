@@ -37,7 +37,7 @@ namespace VideoCamServer
                 PreviewHeight,
                 96,
                 96,
-                PixelFormats.Bgr32,
+                PixelFormats.Bgra32,
                 null);
 
             VideoPreviewImage.Source = _previewBitmap;
@@ -149,8 +149,8 @@ namespace VideoCamServer
         private bool _renderStarted;
         private void StartRenderLoop()
         {
-            //if (_renderStarted)
-            //    return;
+            if (_renderStarted)
+                return;
 
             _renderStarted = true;
 
@@ -246,7 +246,10 @@ namespace VideoCamServer
         {
             CompositionTarget.Rendering -= OnRendering;
             _renderStarted = false;
-            
+            lock (_frameLock)
+            {
+                _latestFrame = null;
+            }
         }
         private void OnFrameReady(byte[] frameData, int width, int height)
         {
@@ -265,7 +268,7 @@ namespace VideoCamServer
             {
                 _videoWidth = width;
                 _videoHeight = height;
-                if (zeroCopyFrame == null || zeroCopyFrame.GetRenderData().Buffer.Length != expected)
+                if (zeroCopyFrame == null || zeroCopyFrame.Capacity != expected)
                 {
                     zeroCopyFrame = new ZeroCopyFrame(expected);
                 }
@@ -273,25 +276,28 @@ namespace VideoCamServer
                 //{
                 //    buffer = new UdpLatestBuffer(5, expected);
                 //}
-                if (_latestFrame == null || _latestFrame.Length != expected)
-                {
-                    _latestFrame = new byte[expected];
-                }
-
-                Buffer.BlockCopy(
-                    frameData,
-                    0,
-                    _latestFrame,
-                    0,
-                    expected);
-                //buffer.Write(_latestFrame);
-                zeroCopyFrame.Push(_latestFrame);
+                zeroCopyFrame.Push(frameData);
             }
 
         }
       
         private void RenderPlaceholderFrame(string message)
         {
+            if (_previewBitmap == null ||
+                _previewBitmap.PixelWidth != PreviewWidth ||
+                _previewBitmap.PixelHeight != PreviewHeight)
+            {
+                VideoPreviewImage.Source = null;
+                _previewBitmap = new WriteableBitmap(
+                    PreviewWidth,
+                    PreviewHeight,
+                    96,
+                    96,
+                    PixelFormats.Bgra32,
+                    null);
+                VideoPreviewImage.Source = _previewBitmap;
+            }
+
             Array.Clear(_previewBuffer, 0, _previewBuffer.Length);
 
             for (int y = 0; y < PreviewHeight; y++)

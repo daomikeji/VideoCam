@@ -8,6 +8,8 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.TextureView
 import android.view.ViewGroup
@@ -21,6 +23,7 @@ import com.facebook.react.bridge.*
 import com.facebook.react.uimanager.NativeViewHierarchyManager
 import com.facebook.react.uimanager.UIManagerModule
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -37,7 +40,7 @@ class VideoStreamingModule(context: ReactApplicationContext) : ReactContextBaseJ
     companion object {
         private const val TAG = "VideoStreaming"
         private const val H264_FRAME_RATE = 30
-        private const val H264_BIT_RATE = 5000000 // 5 Mbps
+        private const val H264_BIT_RATE = 3000000 // 3 Mbps
         private const val VIDEO_WIDTH = 1280
         private const val VIDEO_HEIGHT = 720
     }
@@ -63,12 +66,20 @@ class VideoStreamingModule(context: ReactApplicationContext) : ReactContextBaseJ
     private val UDP_FRAGMENT_MAGIC = byteArrayOf('V'.toByte(), 'C'.toByte(), 'A'.toByte(), 'M'.toByte())
     private var udpSocket: DatagramSocket? = null
     private var tcpSocket: Socket? = null
+    private var videoTcpSocket: Socket? = null
+    private var videoTcpQueue: Channel<ByteArray>? = null
+    private var videoTcpWriterJob: Job? = null
+    private var videoTcpWatchdogJob: Job? = null
+    private var lastReliableVideoSendAt: Long = 0
+    private var lastReliableVideoRetryAt: Long = 0
+    private var droppedReliableFrames: Int = 0
     private var isStreaming = false
     private var udpFrameId = 0
     private var isFrontCamera = false
     private var isFlashOn = false
 
     private var udpTargetIP: String = ""
+    private var udpTargetAddress: InetAddress? = null
     private var udpTargetPort: Int = 9001
     private var tcpTargetIP: String = ""
     private var tcpTargetPort: Int = 9000
@@ -153,6 +164,7 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
         scope.launch {
             try {
                 udpTargetIP = ip
+                udpTargetAddress = InetAddress.getByName(ip)
                 udpTargetPort = udpPort
                 tcpTargetIP = ip
                 tcpTargetPort = tcpPort
@@ -162,6 +174,7 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
                 tcpSocket?.connect(InetSocketAddress(ip, tcpPort), 5000)
                 Log.d(TAG, "TCP connected to $ip:$tcpPort")
                 sendStreamDescription()
+                connectVideoTcpChannel(ip, tcpPort)
 
                 // 初始化UDP Socket 并连接目标地址
                 udpSocket = DatagramSocket()
@@ -184,6 +197,7 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
                 startEncoder()
 
                 isStreaming = true
+                startVideoTcpWatchdog()
 
                 val result = WritableNativeMap().apply {
                     putBoolean("success", true)
@@ -202,6 +216,7 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
         scope.launch {
             try {
                 udpTargetIP = ip
+                udpTargetAddress = InetAddress.getByName(ip)
                 udpTargetPort = udpPort
                 tcpTargetIP = ip
                 tcpTargetPort = tcpPort
@@ -211,6 +226,7 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
                 tcpSocket?.connect(InetSocketAddress(ip, tcpPort), 5000)
                 Log.d(TAG, "TCP connected to $ip:$tcpPort")
                 sendStreamDescription()
+                connectVideoTcpChannel(ip, tcpPort)
 
                 // 初始化UDP Socket 并连接目标地址
                 udpSocket = DatagramSocket()
@@ -239,6 +255,7 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
                 startEncoder()
 
                 isStreaming = true
+                startVideoTcpWatchdog()
 
                 val result = WritableNativeMap().apply {
                     putBoolean("success", true)
@@ -367,6 +384,14 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
                 // 关闭Socket
                 tcpSocket?.close()
                 tcpSocket = null
+                videoTcpWatchdogJob?.cancel()
+                videoTcpWatchdogJob = null
+                videoTcpWriterJob?.cancel()
+                videoTcpWriterJob = null
+                videoTcpQueue?.close()
+                videoTcpQueue = null
+                videoTcpSocket?.close()
+                videoTcpSocket = null
 
                 udpSocket?.close()
                 udpSocket = null
@@ -766,6 +791,20 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
      */
     private fun sendH264NalOverUdp(data: ByteArray) {
         try {
+            if (videoTcpSocket?.isConnected == true) {
+                val queue = videoTcpQueue
+                if (queue != null && queue.trySend(data).isSuccess) {
+                    return
+                }
+
+                droppedReliableFrames++
+                if (droppedReliableFrames >= 5) {
+                    droppedReliableFrames = 0
+                    requestKeyFrame()
+                }
+                return
+            }
+
             if (udpSocket == null) return
 
             val nals = splitAnnexBIntoNals(data)
@@ -786,6 +825,134 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
             }
         } catch (e: Exception) {
             Log.e(TAG, "sendH264NalOverUdp error", e)
+        }
+    }
+
+    @Synchronized
+    private fun connectVideoTcpChannel(ip: String, port: Int) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReliableVideoRetryAt < 1000) {
+            return
+        }
+        lastReliableVideoRetryAt = now
+
+        try {
+            val socket = Socket()
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(ip, port), 3000)
+            socket.soTimeout = 3000
+            socket.outputStream.write("VSTR\n".toByteArray(Charsets.US_ASCII))
+            socket.outputStream.flush()
+
+            val ack = socket.inputStream.read()
+            if (ack < 0) {
+                throw IOException("Video channel closed before ACK")
+            }
+
+            socket.soTimeout = 0
+            closeVideoTcpChannel()
+            videoTcpSocket = socket
+            lastReliableVideoSendAt = SystemClock.elapsedRealtime()
+
+            val queue = Channel<ByteArray>(capacity = 1)
+            videoTcpQueue = queue
+            startVideoTcpWriter(socket, queue)
+            requestKeyFrame()
+            Log.d(TAG, "Reliable TCP video channel connected to $ip:$port")
+        } catch (e: Exception) {
+            closeVideoTcpChannel()
+            Log.w(TAG, "Reliable TCP video channel unavailable, using UDP: ${e.message}")
+        }
+    }
+
+    private fun startVideoTcpWriter(socket: Socket, queue: Channel<ByteArray>) {
+        videoTcpWriterJob?.cancel()
+        videoTcpWriterJob = scope.launch(Dispatchers.IO) {
+            try {
+                for (data in queue) {
+                    if (videoTcpSocket !== socket || !socket.isConnected) {
+                        break
+                    }
+
+                    if (!sendFrameBlocking(socket, data)) {
+                        throw IOException("Reliable TCP video write failed")
+                    }
+
+                    lastReliableVideoSendAt = SystemClock.elapsedRealtime()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Reliable TCP video writer stopped: ${e.message}")
+            } finally {
+                if (videoTcpSocket === socket) {
+                    closeVideoTcpChannel()
+                }
+            }
+        }
+    }
+
+    private fun sendFrameBlocking(socket: Socket, data: ByteArray): Boolean {
+        return try {
+            val lengthPrefix = ByteArray(4)
+            lengthPrefix[0] = ((data.size shr 24) and 0xFF).toByte()
+            lengthPrefix[1] = ((data.size shr 16) and 0xFF).toByte()
+            lengthPrefix[2] = ((data.size shr 8) and 0xFF).toByte()
+            lengthPrefix[3] = (data.size and 0xFF).toByte()
+
+            val output = socket.outputStream
+            output.write(lengthPrefix)
+            output.write(data)
+            output.flush()
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Reliable TCP video send failed: ${e.message}")
+            false
+        }
+    }
+
+    @Synchronized
+    private fun closeVideoTcpChannel() {
+        videoTcpWriterJob?.cancel()
+        videoTcpWriterJob = null
+        videoTcpQueue?.close()
+        videoTcpQueue = null
+        try {
+            videoTcpSocket?.close()
+        } catch (_: Exception) {
+        }
+        videoTcpSocket = null
+    }
+
+    private fun startVideoTcpWatchdog() {
+        if (videoTcpWatchdogJob?.isActive == true) {
+            return
+        }
+
+        videoTcpWatchdogJob = scope.launch {
+            while (isActive && isStreaming) {
+                delay(2000)
+                val now = SystemClock.elapsedRealtime()
+                val socket = videoTcpSocket
+
+                if (socket == null) {
+                    if (now - lastReliableVideoRetryAt >= 5000) {
+                        connectVideoTcpChannel(tcpTargetIP, tcpTargetPort)
+                    }
+                } else if (now - lastReliableVideoSendAt > 5000) {
+                    Log.w(TAG, "Reliable TCP video stalled, reconnecting")
+                    closeVideoTcpChannel()
+                    connectVideoTcpChannel(tcpTargetIP, tcpTargetPort)
+                }
+            }
+        }
+    }
+
+    private fun requestKeyFrame() {
+        try {
+            val params = Bundle()
+            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            mediaCodec?.setParameters(params)
+        } catch (e: Exception) {
+            Log.w(TAG, "Request key frame failed: ${e.message}")
         }
     }
 
@@ -815,8 +982,6 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
 
                 if (!sendUDPPacket(packetData)) {
                     Log.e(TAG, "UDP fragment send failed for nalIndex=$nalIndex fragment=$fragmentIndex size=${packetData.size}")
-                } else {
-                    Log.d(TAG, "UDP fragment sent nalIndex=$nalIndex fragment=$fragmentIndex size=${packetData.size}")
                 }
 
                 offset += chunkSize
@@ -958,10 +1123,9 @@ Log.d(TAG, "packet received len=${packet.length} from=${packet.address.hostAddre
      */
     private fun sendUDPPacket(data: ByteArray): Boolean {
         try {
-            val address = InetAddress.getByName(udpTargetIP)
+            val address = udpTargetAddress ?: InetAddress.getByName(udpTargetIP)
             val packet = DatagramPacket(data, data.size, address, udpTargetPort)
             udpSocket?.send(packet)
-            Log.d(TAG, "UDP packet sent, size=${data.size}, target=$udpTargetIP:$udpTargetPort")
             return true
         } catch (e: IOException) {
             val msg = e.message ?: ""

@@ -15,14 +15,14 @@ namespace VideoCamServer.Services
     }
 
     /// <summary>
-    /// OBS Virtual Camera ÊµÏÖ
-    /// Óë obs-virtualsource.dll ½øĞĞ½»»¥£¬½«ÊÓÆµÖ¡ÍÆËÍµ½ĞéÄâÉãÏñÍ·
+    /// VirtualCam DirectShow filter å®ç°ã€‚
+    /// é€šè¿‡å‘½åå…±äº«å†…å­˜æŠŠ BGRA å¸§äº¤ç»™è™šæ‹Ÿæ‘„åƒå¤´çš„è¯»å–çº¿ç¨‹ã€‚
     /// </summary>
     public sealed class VirtualCamera : IVirtualCameraSink
     {
         private bool _isShutdown;
         private bool _isStarted;
-        private long _frameCounter;
+        private bool _pushFailureLogged;
         private readonly object _pushLock = new object();
 
         public int Width { get; }
@@ -47,27 +47,31 @@ namespace VideoCamServer.Services
         {
             try
             {
-                // Æô¶¯ OBS ĞéÄâÉãÏñÍ·
-                bool success = OBSVirtualCameraInterop.obs_virtual_cam_start();
-                if (success)
+                int version = VirtualCameraDllInterop.VideoCamVirtualCameraGetVersion();
+                if (version > 0)
                 {
                     _isStarted = true;
-                    LogHelper.WriteInfoLog($"[VirtualCamera] OBS ĞéÄâÉãÏñÍ·ÒÑÆô¶¯ ({Width}x{Height} @ {Fps}fps)");
+                    LogHelper.WriteInfoLog($"[VirtualCamera] VirtualCam.dll å·²è¿æ¥ï¼Œåè®®ç‰ˆæœ¬={version} ({Width}x{Height} @ {Fps}fps)");
                 }
                 else
                 {
-                    LogHelper.WriteInfoLog("[VirtualCamera] ¾¯¸æ: OBS ĞéÄâÉãÏñÍ·Æô¶¯Ê§°Ü");
+                    LogHelper.WriteInfoLog("[VirtualCamera] è­¦å‘Š: VirtualCam.dll è¿”å›æ— æ•ˆç‰ˆæœ¬");
                     _isStarted = false;
                 }
             }
             catch (DllNotFoundException)
             {
-                LogHelper.WriteInfoLog("[VirtualCamera] ´íÎó: ÕÒ²»µ½ obs-virtualsource.dll£¬ÇëÈ·±£ÒÑÕıÈ·°²×° OBS Virtual Camera");
+                LogHelper.WriteInfoLog("[VirtualCamera] é”™è¯¯: æ‰¾ä¸åˆ° VirtualCam.dllï¼Œè¯·å…ˆæ„å»ºå¹¶å¤åˆ¶åˆ°æœåŠ¡ç«¯è¾“å‡ºç›®å½•");
+                _isStarted = false;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                LogHelper.WriteInfoLog("[VirtualCamera] é”™è¯¯: VirtualCam.dll ç‰ˆæœ¬è¿‡æ—§ï¼Œç¼ºå°‘ PushNewFrameBGRA æ¥å£");
                 _isStarted = false;
             }
             catch (Exception ex)
             {
-                LogHelper.WriteInfoLog($"[VirtualCamera] ´íÎó: ³õÊ¼»¯Ê§°Ü - {ex.Message}");
+                LogHelper.WriteInfoLog($"[VirtualCamera] é”™è¯¯: åˆå§‹åŒ–å¤±è´¥ - {ex.Message}");
                 _isStarted = false;
             }
         }
@@ -86,7 +90,12 @@ namespace VideoCamServer.Services
 
             if (!_isStarted)
             {
-                // ĞéÄâÉãÏñÍ·Î´Æô¶¯£¬Ìø¹ıÖ¡ÍÆËÍ
+                return;
+            }
+
+            int expectedLength = Width * Height * 4;
+            if (frameData.Length < expectedLength)
+            {
                 return;
             }
 
@@ -94,33 +103,20 @@ namespace VideoCamServer.Services
             {
                 try
                 {
-                    // ½«Ö¡Êı¾İ¹Ì¶¨ÔÚÄÚ´æÖĞ
                     GCHandle pinnedArray = GCHandle.Alloc(frameData, GCHandleType.Pinned);
                     try
                     {
                         IntPtr dataPtr = pinnedArray.AddrOfPinnedObject();
-
-                        // ¼ÆËãÊ±¼ä´Á£¨ÄÉÃë£©
-                        ulong timestamp = (ulong)(_frameCounter * 1000000000L / Fps);
-                        _frameCounter++;
-
-                        // ¼ÆËãĞĞ´óĞ¡£¨stride£©
-                        // ¼ÙÉèÊÇ BGRA ¸ñÊ½£¨4 ×Ö½Ú/ÏñËØ£©
-                        uint linesize = (uint)(Width * 4);
-
-                        // ´´½¨ÊÓÆµÖ¡½á¹¹
-                        var frame = new OBSVirtualCameraInterop.VideoFrame
+                        bool pushed = VirtualCameraDllInterop.PushNewFrameBGRA(
+                            dataPtr,
+                            Width,
+                            Height,
+                            Width * 4);
+                        if (!pushed && !_pushFailureLogged)
                         {
-                            data = dataPtr,
-                            width = (uint)Width,
-                            height = (uint)Height,
-                            linesize = linesize,
-                            timestamp = timestamp,
-                            format = OBSVirtualCameraInterop.VideoFormat.VIDEO_FORMAT_BGRA
-                        };
-
-                        // ÍÆËÍÖ¡µ½ OBS ĞéÄâÉãÏñÍ·
-                        OBSVirtualCameraInterop.obs_virtual_cam_video(ref frame);
+                            _pushFailureLogged = true;
+                            LogHelper.WriteInfoLog("[VirtualCamera] æ¨å¸§å¤±è´¥ï¼Œè¯·ç¡®è®¤ç”»é¢ä¸º 1280x720 ä¸” VirtualCam.dll å·²æ³¨å†Œ");
+                        }
                     }
                     finally
                     {
@@ -129,7 +125,7 @@ namespace VideoCamServer.Services
                 }
                 catch (Exception ex)
                 {
-                    LogHelper.WriteExceptionLog($"[VirtualCamera] ´íÎó: ÍÆËÍÖ¡Ê§°Ü - {ex.Message}");
+                    LogHelper.WriteExceptionLog($"[VirtualCamera] é”™è¯¯: æ¨é€å¸§å¤±è´¥ - {ex.Message}");
                 }
             }
         }
@@ -145,14 +141,13 @@ namespace VideoCamServer.Services
             {
                 if (_isStarted)
                 {
-                    OBSVirtualCameraInterop.obs_virtual_cam_stop();
-                    LogHelper.WriteInfoLog("[VirtualCamera] OBS ĞéÄâÉãÏñÍ·ÒÑÍ£Ö¹");
+                    LogHelper.WriteInfoLog("[VirtualCamera] è™šæ‹Ÿæ‘„åƒå¤´æ¨å¸§å·²åœæ­¢");
                     _isStarted = false;
                 }
             }
             catch (Exception ex)
             {
-                LogHelper.WriteExceptionLog($"[VirtualCamera] ¾¯¸æ: ¹Ø±ÕĞéÄâÉãÏñÍ·Ê±³ö´í - {ex.Message}");
+                LogHelper.WriteExceptionLog($"[VirtualCamera] è­¦å‘Š: å…³é—­è™šæ‹Ÿæ‘„åƒå¤´æ—¶å‡ºé”™ - {ex.Message}");
             }
         }
 
